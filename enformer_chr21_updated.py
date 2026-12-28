@@ -11,15 +11,24 @@ from enformer_pytorch import from_pretrained
 # ============================================================
 
 WINDOW_SIZE = 196_608
-STRIDE = WINDOW_SIZE
-FASTA_PATTERN = "sequence of chr. 21*"
+OUTPUT_BINS = 896
+BIN_SIZE = 128
+OUTPUT_LENGTH = OUTPUT_BINS * BIN_SIZE             # 114,688 bp
+PREDICTION_OFFSET = (WINDOW_SIZE - OUTPUT_LENGTH) // 2  # 40,960 bp
+
+# Enformer predicts the middle 114,688 bp of each 196,608 bp window.
+# Using that length as the stride makes the predicted regions
+# cover the input sequence without gaps.
+STRIDE = OUTPUT_LENGTH
+
 MODEL_NAME = "EleutherAI/enformer-official-rough"
 
-# Change this if your FASTA file is stored somewhere else.
+# Used only when no input file is given on the command line.
 DESKTOP_LOCATIONS = [
     Path.home() / "OneDrive" / "Desktop",
     Path.home() / "Desktop",
 ]
+FASTA_EXTENSIONS = (".fa", ".fasta", ".fna", ".ffn")
 
 
 # ============================================================
@@ -232,101 +241,171 @@ def one_hot_encode(dna_string):
 
 
 # ============================================================
-# FIND AND LOAD THE CHROMOSOME 21 FASTA FILE
+# INPUT LOADING (ANY FASTA FILE OR PLAIN DNA SEQUENCE FILE)
 # ============================================================
 
-desktop = next(
-    (folder for folder in DESKTOP_LOCATIONS if folder.is_dir()),
-    None
-)
+def crop_sequence(sequence, start=None, end=None):
+    """
+    Cut a 1-based inclusive region from a sequence.
 
-if desktop is None:
-    raise FileNotFoundError(
-        "Could not find a Desktop folder. Checked:\n"
-        + "\n".join(str(folder) for folder in DESKTOP_LOCATIONS)
-        + "\nUpdate DESKTOP_LOCATIONS in the settings section."
+    Returns (sequence_slice, offset) where offset is the 0-based
+    position of the slice in the full sequence.
+    """
+    if start is not None and start < 1:
+        raise ValueError("start must be 1 or greater.")
+
+    if end is not None and end < 1:
+        raise ValueError("end must be 1 or greater.")
+
+    if start is not None and end is not None and end < start:
+        raise ValueError("end must be greater than or equal to start.")
+
+    length = len(sequence)
+
+    if end is not None and end > length:
+        raise ValueError(
+            f"end ({end}) is beyond the sequence length ({length})."
+        )
+
+    offset = (start - 1) if start is not None else 0
+    sliced = sequence[offset:end] if end is not None else sequence[offset:]
+
+    if not sliced:
+        raise ValueError("The selected region is empty.")
+
+    return sliced, offset
+
+
+def load_records(input_path, record=None, start=None, end=None):
+    """
+    Load DNA sequences from a FASTA file or a plain sequence text file.
+
+    The input can be:
+        - FASTA (.fa, .fasta, .fna, .ffn), optionally gzipped (.gz)
+        - A plain text file that contains only DNA bases
+
+    Returns a list of:
+        (record_name, sequence, offset)
+
+    offset is the 0-based genomic position of the sequence slice
+    (non-zero only when start is given).
+    """
+    input_path = Path(input_path).expanduser()
+
+    if not input_path.is_file():
+        raise FileNotFoundError(f"Input file not found: {input_path}")
+
+    gzipped = input_path.suffix.lower() == ".gz"
+    opener = gzip.open if gzipped else open
+
+    # Peek at the first non-empty line to detect the file type.
+    first_char = ""
+    with opener(input_path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            line = line.strip()
+            if line:
+                first_char = line[0]
+                break
+
+    if first_char == ">":
+        all_records = load_fasta(input_path)
+
+        if record is not None:
+            matches = {
+                header: sequence
+                for header, sequence in all_records.items()
+                if header == record or header.split()[0] == record
+            }
+            if not matches:
+                available = ", ".join(all_records.keys())
+                raise KeyError(
+                    f"Record '{record}' was not found. "
+                    f"Available records: {available}"
+                )
+            selected = matches
+        else:
+            selected = all_records
+
+        results = []
+        for header, sequence in selected.items():
+            name = header.split()[0]
+            sliced, offset = crop_sequence(sequence, start, end)
+            results.append((name, sliced, offset))
+        return results
+
+    # Plain DNA sequence file (not FASTA).
+    parts = []
+    with opener(input_path, "rt", encoding="utf-8") as handle:
+        for line in handle:
+            parts.append("".join(line.split()))
+    sequence = "".join(parts).upper()
+
+    if not sequence:
+        raise ValueError(f"Input file contains no DNA sequence: {input_path}")
+
+    allowed = set("ACGTRYSWKMBDHVN")
+    invalid = set(sequence) - allowed
+    if invalid:
+        raise ValueError(
+            "Input file does not look like FASTA or plain DNA. "
+            f"Unexpected character(s): {sorted(invalid)}"
+        )
+
+    name = input_path.stem
+    if name.lower().endswith((".fa", ".fasta", ".fna", ".ffn")):
+        name = Path(name).stem
+
+    sliced, offset = crop_sequence(sequence, start, end)
+    return [(name, sliced, offset)]
+
+
+def find_default_input():
+    """Find a FASTA file on the Desktop when no input is given."""
+    desktop = next(
+        (folder for folder in DESKTOP_LOCATIONS if folder.is_dir()),
+        None
     )
 
-candidates = sorted(desktop.glob(FASTA_PATTERN))
+    if desktop is None:
+        raise FileNotFoundError(
+            "No input file was given, and no Desktop folder was found. "
+            "Checked:\n"
+            + "\n".join(str(folder) for folder in DESKTOP_LOCATIONS)
+        )
 
-if not candidates:
-    raise FileNotFoundError(
-        f"No file beginning '{FASTA_PATTERN}' was found in: {desktop}"
+    candidates = sorted(
+        path
+        for path in desktop.iterdir()
+        if path.is_file()
+        and (
+            path.suffix.lower() in FASTA_EXTENSIONS
+            or (
+                path.suffix.lower() == ".gz"
+                and path.stem.lower().endswith(FASTA_EXTENSIONS)
+            )
+        )
     )
 
-fasta_file = candidates[0]
+    if not candidates:
+        raise FileNotFoundError(
+            f"No FASTA file was found in: {desktop}\n"
+            "Give an input file as an argument."
+        )
 
-print("Reading FASTA file:", fasta_file)
+    if len(candidates) > 1:
+        print(
+            "Several FASTA files were found on the Desktop. "
+            f"Using the first one: {candidates[0].name}"
+        )
 
-# Load all FASTA records.
-records = load_fasta(fasta_file)
-
-# Use the first FASTA record as the chromosome sequence.
-header = next(iter(records))
-chr21_sequence = records[header]
-
-print("Header:", header)
-print("Sequence length:", len(chr21_sequence))
-print("First 50 bases:", chr21_sequence[:50])
-
-
-# ============================================================
-# FUNCTION 2: CREATE WINDOWS
-# ============================================================
-
-windows = slice_windows(
-    chr21_sequence,
-    window_size=WINDOW_SIZE,
-    stride=STRIDE
-)
-
-print("\n========== FUNCTION 2 OUTPUT ==========")
-print("Number of windows:", len(windows))
-print(
-    "First window coordinates:",
-    windows[0][1],
-    "-",
-    windows[0][2]
-)
-print("First window length:", len(windows[0][0]))
-print("First window sequence:", windows[0][0][:50])
-
-
-# ============================================================
-# FUNCTION 3: ENCODE WINDOWS
-# ============================================================
-
-encoded_windows = []
-
-for window_sequence, global_start, global_end in windows:
-    encoded = one_hot_encode(window_sequence)
-    encoded_windows.append(encoded)
-
-print("\n========== FUNCTION 3 OUTPUT ==========")
-print("Total encoded windows:", len(encoded_windows))
-print("Encoded window shape:", encoded_windows[0].shape)
-print("Data type:", encoded_windows[0].dtype)
-
-# The expected shape is (196608, 4).
-if encoded_windows[0].shape != (WINDOW_SIZE, 4):
-    raise RuntimeError(
-        "Unexpected one-hot shape. "
-        f"Expected {(WINDOW_SIZE, 4)}, got {encoded_windows[0].shape}."
-    )
-
-# Choose how many nucleotide positions to display.
-number_of_positions = 10
-
-print(f"\nFirst {number_of_positions} encoded positions:")
-# Rows are nucleotide positions; columns are A, C, G, T.
-print(encoded_windows[0][:number_of_positions, :])
+    return candidates[0]
 
 
 # ============================================================
 # FUNCTION 4: PREDICT ONE DNA WINDOW WITH ENFORMER
 # ============================================================
 
-def predict_window(model, one_hot_array, device):
+def predict_window(model, one_hot_array, device, verbose=True):
     """
     Run Enformer on one one-hot encoded DNA window.
 
@@ -370,7 +449,8 @@ def predict_window(model, one_hot_array, device):
             f"Received {tensor.shape[1]}."
         )
 
-    print("Input tensor shape passed to Enformer:", tuple(tensor.shape))
+    if verbose:
+        print("Input tensor shape passed to Enformer:", tuple(tensor.shape))
 
     # Move input to the selected device and use float32.
     tensor = tensor.to(
@@ -393,52 +473,6 @@ def predict_window(model, one_hot_array, device):
     return predictions
 
 
-print("\nFunction 4 successfully defined.")
-
-
-# ============================================================
-# LOAD PRETRAINED ENFORMER MODEL
-# ============================================================
-
-print("\nLoading pretrained Enformer model...")
-
-model = from_pretrained(MODEL_NAME)
-model.eval()
-
-# Use NVIDIA CUDA if available; otherwise use CPU.
-device = torch.device(
-    "cuda" if torch.cuda.is_available() else "cpu"
-)
-
-model = model.to(device)
-
-print("Enformer model loaded successfully!")
-print("Device:", device)
-
-
-# ============================================================
-# PREDICT USING THE FIRST ENCODED WINDOW
-# ============================================================
-
-predictions = predict_window(
-    model,
-    encoded_windows[0],
-    device
-)
-
-
-# ============================================================
-# DISPLAY FUNCTION 4 RESULTS
-# ============================================================
-
-print("\n========== FUNCTION 4 OUTPUT ==========")
-print("Prediction shape:", predictions.shape)
-print("Prediction data type:", predictions.dtype)
-
-print("\nFirst 5 prediction bins and first 10 human tracks:")
-print(predictions[:5, :10])
-
-
 # ============================================================
 # FUNCTION 5: EXTRACT ENHANCER SCORES
 # ============================================================
@@ -447,7 +481,8 @@ def extract_enhancer_scores(
     raw_predictions,
     model_type="enformer",
     track_names=None,
-    metadata_path=None
+    metadata_path=None,
+    verbose=True
 ):
     """
     Extract enhancer-associated signals from Enformer predictions.
@@ -727,66 +762,59 @@ def extract_enhancer_scores(
     # STEP 7: DISPLAY RESULTS
     # --------------------------------------------------------
 
-    print("\n========== FUNCTION 5 OUTPUT ==========")
+    if verbose:
 
-    print(
-        "Total prediction bins:",
-        predictions.shape[0]
-    )
+        print("\n========== FUNCTION 5 OUTPUT ==========")
 
-    print(
-        "Total Enformer tracks:",
-        predictions.shape[1]
-    )
-
-    print(
-        "Selected enhancer-associated tracks:",
-        len(selected_indices)
-    )
-
-    print(
-        "H3K27ac tracks:",
-        sum(
-            "H3K27AC" in track_names[i].upper()
-            for i in selected_indices
+        print(
+            "Total prediction bins:",
+            predictions.shape[0]
         )
-    )
 
-    print(
-        "DNase tracks:",
-        sum(
-            "DNASE" in track_names[i].upper()
-            for i in selected_indices
+        print(
+            "Total Enformer tracks:",
+            predictions.shape[1]
         )
-    )
 
-    print(
-        "ATAC tracks:",
-        sum(
-            "ATAC" in track_names[i].upper()
-            for i in selected_indices
+        print(
+            "Selected enhancer-associated tracks:",
+            len(selected_indices)
         )
-    )
 
-    print(
-        "Enhancer score shape:",
-        enhancer_scores.shape
-    )
+        print(
+            "H3K27ac tracks:",
+            sum(
+                "H3K27AC" in track_names[i].upper()
+                for i in selected_indices
+            )
+        )
 
-    print("\nFirst 10 enhancer scores:")
+        print(
+            "DNase tracks:",
+            sum(
+                "DNASE" in track_names[i].upper()
+                for i in selected_indices
+            )
+        )
 
-    print(enhancer_scores[:10])
+        print(
+            "ATAC tracks:",
+            sum(
+                "ATAC" in track_names[i].upper()
+                for i in selected_indices
+            )
+        )
+
+        print(
+            "Enhancer score shape:",
+            enhancer_scores.shape
+        )
+
+        print("\nFirst 10 enhancer scores:")
+
+        print(enhancer_scores[:10])
 
     return enhancer_scores
-
-# ============================================================
-# APPLY FUNCTION 5
-# ============================================================
-
-enhancer_scores = extract_enhancer_scores(
-    raw_predictions=predictions,
-    model_type="enformer"
-)
 
 
 # ============================================================
@@ -971,17 +999,6 @@ def threshold_scores(
     # --------------------------------------------------------
 
     return hit_indices, hit_mask, threshold
-
-# ============================================================
-# APPLY FUNCTION 6
-# ============================================================
-
-hit_indices, hit_mask, enhancer_threshold = threshold_scores(
-    scores=enhancer_scores,
-    bin_size=128,
-    percentile=90,
-    min_score=None
-)
 
 # ============================================================
 # FUNCTION 7: MERGE CANDIDATE ENHANCER BINS
@@ -1296,20 +1313,6 @@ def merge_bins(
 
     return merged_regions
 
-
-# ============================================================
-# APPLY FUNCTION 7
-# ============================================================
-
-merged_regions = merge_bins(
-    hit_indices=hit_indices,
-    scores=enhancer_scores,
-    bin_size=128,
-    max_gap=500,
-    min_length=200,
-    window_start=windows[0][1],
-    input_window_size=196608
-)
 
 
 # ============================================================
@@ -1627,16 +1630,585 @@ def export_bed(
 
 
 # ============================================================
-# APPLY FUNCTION 8
+# MAIN PIPELINE: ANALYSE ANY DNA SEQUENCE
 # ============================================================
 
-bed_file = export_bed(
-    enhancer_regions=merged_regions,
-    chrom="chr21",
-    output_path=(
-        r"C:\Users\KUBER\OneDrive\Desktop"
-        r"\chr21_candidate_enhancers.bed"
-    ),
-    score_scale=1000,
-    score_mode="relative"
-)
+def analyse_record(
+    record_name,
+    sequence,
+    model,
+    device,
+    stride=STRIDE,
+    percentile=90,
+    min_score=None,
+    max_gap=500,
+    min_length=200,
+    metadata_path=None,
+    verbose=True
+):
+    """
+    Run the full enhancer pipeline on one DNA sequence.
+
+    Enformer only predicts the central 114,688 bp of its 196,608 bp
+    window. To cover the sequence from base 1 to the last base, the
+    sequence is padded with N bases at the start by PREDICTION_OFFSET
+    bases. Then the first window's output starts exactly at base 1,
+    and windows are stepped by stride (default: full output length)
+    so every base gets a prediction bin.
+
+    Returns:
+        regions: list of (start, end, max_score) candidate enhancer
+                 regions with 0-based coordinates on this sequence.
+        bin_table: list of (start, end, score) for every prediction
+                   bin across the whole sequence (0-based).
+    """
+    seq_len = len(sequence)
+
+    if seq_len <= 0:
+        raise ValueError(
+            f"Record '{record_name}' is empty."
+        )
+
+    if stride <= 0:
+        raise ValueError("stride must be greater than 0.")
+
+    if stride % BIN_SIZE != 0:
+        raise ValueError(
+            f"stride must be a multiple of {BIN_SIZE} bp."
+        )
+
+    if stride > WINDOW_SIZE:
+        raise ValueError(
+            "stride must not exceed the Enformer window size "
+            f"({WINDOW_SIZE} bp), or parts of the sequence are skipped."
+        )
+
+    # Pad the left side so the first predicted bin starts at base 1.
+    padded_sequence = ("N" * PREDICTION_OFFSET) + sequence
+    windows = slice_windows(padded_sequence, WINDOW_SIZE, stride)
+
+    useful_windows = [
+        window
+        for window in windows
+        if (window[1] - 1) < seq_len
+    ]
+
+    print(
+        f"\nAnalysing '{record_name}': {seq_len} bp, "
+        f"{len(useful_windows)} window(s) for full coverage"
+    )
+
+    # Collect one score per 128 bp bin across all windows.
+    # Key = 0-based genomic bin start relative to this sequence.
+    bin_scores = {}
+
+    for window_number, (window_sequence, global_start, global_end) in enumerate(
+        useful_windows, start=1
+    ):
+        # The first output bin of this window starts at this sequence position.
+        window_output_start = global_start - 1
+
+        encoded = one_hot_encode(window_sequence)
+
+        raw_predictions = predict_window(
+            model,
+            encoded,
+            device,
+            verbose=verbose
+        )
+
+        window_scores = extract_enhancer_scores(
+            raw_predictions=raw_predictions,
+            model_type="enformer",
+            metadata_path=metadata_path,
+            verbose=verbose
+        )
+
+        for bin_index, score in enumerate(window_scores):
+            bin_start = window_output_start + bin_index * BIN_SIZE
+
+            if bin_start >= seq_len:
+                break
+
+            score = float(score)
+
+            # Overlapping windows: keep the highest score for each bin.
+            if bin_start not in bin_scores or score > bin_scores[bin_start]:
+                bin_scores[bin_start] = score
+
+        print(
+            f"  Window {window_number}/{len(useful_windows)} done "
+            f"(sequence {window_output_start + 1}-"
+            f"{min(window_output_start + OUTPUT_LENGTH, seq_len)})"
+        )
+
+    if not bin_scores:
+        raise ValueError(
+            f"No prediction bins fell inside record '{record_name}'."
+        )
+
+    bin_starts = sorted(bin_scores)
+
+    # List of every bin across the whole sequence, in order.
+    bin_table = [
+        (
+            int(bin_start),
+            int(min(bin_start + BIN_SIZE, seq_len)),
+            float(bin_scores[bin_start])
+        )
+        for bin_start in bin_starts
+    ]
+
+    covered_bases = sum(end - start for start, end, _ in bin_table)
+
+    print(
+        f"Coverage: {covered_bases}/{seq_len} bp "
+        f"({len(bin_table)} bins)"
+    )
+
+    if covered_bases < seq_len:
+        print(
+            "Warning: some bases have no prediction bin. "
+            "Use the default stride for full coverage."
+        )
+
+    base = bin_starts[0]
+    last_bin = bin_starts[-1]
+    number_of_bins = (last_bin - base) // BIN_SIZE + 1
+
+    dense_scores = np.zeros(number_of_bins, dtype=np.float64)
+
+    for bin_start in bin_starts:
+        dense_scores[(bin_start - base) // BIN_SIZE] = bin_scores[bin_start]
+
+    covered_scores = np.array(
+        [bin_scores[bin_start] for bin_start in bin_starts],
+        dtype=np.float64
+    )
+
+    # Threshold across all covered bins in this record.
+    _, _, threshold = threshold_scores(
+        scores=covered_scores,
+        bin_size=BIN_SIZE,
+        percentile=percentile,
+        min_score=min_score
+    )
+
+    hit_indices = np.array(
+        [
+            (bin_start - base) // BIN_SIZE
+            for bin_start in bin_starts
+            if bin_scores[bin_start] >= threshold
+        ],
+        dtype=np.int64
+    )
+
+    # merge_bins adds PREDICTION_OFFSET when the input window size equals
+    # the prediction length, so pass the dense array and base directly.
+    dense_input_size = number_of_bins * BIN_SIZE
+
+    merged_regions = merge_bins(
+        hit_indices=hit_indices,
+        scores=dense_scores,
+        bin_size=BIN_SIZE,
+        max_gap=max_gap,
+        min_length=min_length,
+        window_start=base + 1,
+        input_window_size=dense_input_size
+    )
+
+    # Clip regions to the real sequence end.
+    clipped_regions = []
+
+    for region_start, region_end, max_score in merged_regions:
+        region_start = int(region_start)
+        region_end = min(int(region_end), seq_len)
+
+        if region_start < seq_len and region_end > region_start:
+            clipped_regions.append((region_start, region_end, float(max_score)))
+
+    print(
+        f"Record '{record_name}': {len(clipped_regions)} "
+        "candidate enhancer region(s) found"
+    )
+
+    return clipped_regions, bin_table
+
+
+def export_full_scores(bin_table, chrom, output_path, offset=0):
+    """
+    Write the enhancer score of every 128 bp bin across the full
+    sequence to a tab-separated file.
+
+    Columns: chrom, start, end, enhancer_score
+    Coordinates are 0-based and half-open.
+    """
+    import csv
+
+    output_file = Path(output_path).expanduser()
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+
+    with output_file.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.writer(file, delimiter="\t", lineterminator="\n")
+        writer.writerow(["chrom", "start", "end", "enhancer_score"])
+
+        for start, end, score in bin_table:
+            writer.writerow(
+                [
+                    chrom,
+                    int(start) + offset,
+                    int(end) + offset,
+                    f"{float(score):.6f}"
+                ]
+            )
+
+    print("Full score file saved:", output_file.resolve())
+    return output_file
+
+
+def build_sample_summary(record_name, seq_len, regions, bin_table):
+    """
+    Build the enhancer summary for one patient/sample.
+
+    The values describe how much enhancer signal the sample has:
+      enhancer_burden_score  : sum of all 128 bp bin scores across the
+                               whole sequence (total enhancer signal).
+      mean_enhancer_score    : average bin score across the sequence.
+      max_enhancer_score     : highest bin score in the sequence.
+      candidate_enhancer_regions : number of enhancer regions found.
+      total_enhancer_bp      : total length of those regions.
+      enhancer_fraction_pct  : percent of sequence covered by enhancers.
+    """
+    scores = [float(score) for _, _, score in bin_table]
+    region_lengths = [int(end) - int(start) for start, end, _ in regions]
+
+    total_signal = float(sum(scores)) if scores else 0.0
+    mean_score = float(np.mean(scores)) if scores else 0.0
+    max_score = float(max(scores)) if scores else 0.0
+    total_enhancer_bp = int(sum(region_lengths))
+
+    return {
+        "record": record_name,
+        "sequence_length_bp": int(seq_len),
+        "covered_bins": len(bin_table),
+        "enhancer_burden_score": total_signal,
+        "mean_enhancer_score": mean_score,
+        "max_enhancer_score": max_score,
+        "candidate_enhancer_regions": len(regions),
+        "total_enhancer_bp": total_enhancer_bp,
+        "enhancer_fraction_pct": (
+            (100.0 * total_enhancer_bp / seq_len) if seq_len else 0.0
+        )
+    }
+
+
+def export_summary(summaries, output_path):
+    """
+    Write one row per patient/sample to a tab-separated summary file.
+    """
+    import csv
+
+    columns = [
+        "record",
+        "sequence_length_bp",
+        "covered_bins",
+        "enhancer_burden_score",
+        "mean_enhancer_score",
+        "max_enhancer_score",
+        "candidate_enhancer_regions",
+        "total_enhancer_bp",
+        "enhancer_fraction_pct"
+    ]
+
+    output_file = Path(output_path).expanduser()
+    output_file.parent.mkdir(parents=True, exist_ok=True)
+
+    with output_file.open("w", encoding="utf-8", newline="") as file:
+        writer = csv.writer(file, delimiter="\t", lineterminator="\n")
+        writer.writerow(columns)
+
+        for summary in summaries:
+            writer.writerow(
+                [
+                    summary["record"],
+                    summary["sequence_length_bp"],
+                    summary["covered_bins"],
+                    f"{summary['enhancer_burden_score']:.6f}",
+                    f"{summary['mean_enhancer_score']:.6f}",
+                    f"{summary['max_enhancer_score']:.6f}",
+                    summary["candidate_enhancer_regions"],
+                    summary["total_enhancer_bp"],
+                    f"{summary['enhancer_fraction_pct']:.4f}"
+                ]
+            )
+
+    print("\nSummary file saved:", output_file.resolve())
+    return output_file
+
+
+def build_parser():
+    import argparse
+
+    parser = argparse.ArgumentParser(
+        description=(
+            "Predict enhancer regions for any DNA sequence with Enformer. "
+            "The input can be a FASTA file (multiple records allowed), "
+            "a gzipped FASTA file, or a plain text file of DNA bases."
+        )
+    )
+
+    parser.add_argument(
+        "input",
+        nargs="?",
+        default=None,
+        help=(
+            "FASTA or plain DNA text file. If omitted, the script "
+            "looks for a FASTA file on the Desktop."
+        )
+    )
+    parser.add_argument(
+        "--record",
+        default=None,
+        help=(
+            "FASTA record name (first word of the header) to analyse. "
+            "Default: all records."
+        )
+    )
+    parser.add_argument(
+        "--start",
+        type=int,
+        default=None,
+        help="1-based start of a region inside the sequence."
+    )
+    parser.add_argument(
+        "--end",
+        type=int,
+        default=None,
+        help="1-based inclusive end of a region inside the sequence."
+    )
+    parser.add_argument(
+        "--output",
+        default=None,
+        help=(
+            "Output BED file path. Default: next to the input file, "
+            "named <input>_enhancers.bed."
+        )
+    )
+    parser.add_argument(
+        "--stride",
+        type=int,
+        default=STRIDE,
+        help=(
+            f"Step between Enformer windows in bp (multiple of {BIN_SIZE}). "
+            f"Default: {STRIDE} (full coverage, no gaps)."
+        )
+    )
+    parser.add_argument(
+        "--percentile",
+        type=float,
+        default=90,
+        help="Threshold percentile for candidate bins. Default: 90."
+    )
+    parser.add_argument(
+        "--min-score",
+        type=float,
+        default=None,
+        help="Optional minimum absolute enhancer score."
+    )
+    parser.add_argument(
+        "--max-gap",
+        type=int,
+        default=500,
+        help="Maximum gap in bp between bins that are merged. Default: 500."
+    )
+    parser.add_argument(
+        "--min-length",
+        type=int,
+        default=200,
+        help="Minimum length in bp of a merged region. Default: 200."
+    )
+    parser.add_argument(
+        "--score-scale",
+        type=int,
+        default=1000,
+        help="Maximum BED score (0-1000). Default: 1000."
+    )
+    parser.add_argument(
+        "--score-mode",
+        choices=("relative", "probability"),
+        default="relative",
+        help="How BED scores are scaled. Default: relative."
+    )
+    parser.add_argument(
+        "--device",
+        choices=("auto", "cpu", "cuda"),
+        default="auto",
+        help="Device to run Enformer on. Default: auto."
+    )
+    parser.add_argument(
+        "--metadata",
+        default=None,
+        help="Optional path to Enformer targets_human.txt track metadata."
+    )
+    parser.add_argument(
+        "--model",
+        default=MODEL_NAME,
+        help=f"Enformer model name. Default: {MODEL_NAME}"
+    )
+    parser.add_argument(
+        "--quiet",
+        action="store_true",
+        help="Reduce printed output."
+    )
+
+    return parser
+
+
+def safe_filename(text):
+    return "".join(
+        char if (char.isalnum() or char in "._-") else "_"
+        for char in text
+    )
+
+
+def main(argv=None):
+    parser = build_parser()
+    args = parser.parse_args(argv)
+    verbose = not args.quiet
+
+    input_path = Path(args.input) if args.input else find_default_input()
+    print("Input file:", input_path)
+
+    records = load_records(
+        input_path,
+        record=args.record,
+        start=args.start,
+        end=args.end
+    )
+
+    print("Records to analyse:", len(records))
+
+    if args.output:
+        output_path = Path(args.output).expanduser()
+    else:
+        name = input_path.name
+        if name.lower().endswith(".gz"):
+            name = name[:-3]
+        for extension in FASTA_EXTENSIONS:
+            if name.lower().endswith(extension):
+                name = name[: -len(extension)]
+                break
+        output_path = input_path.with_name(f"{name}_enhancers.bed")
+
+    if output_path.suffix.lower() != ".bed":
+        raise ValueError("Output file must have a .bed extension.")
+
+    print("\nLoading pretrained Enformer model...")
+
+    model = from_pretrained(args.model)
+    model.eval()
+
+    if args.device == "auto":
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+    else:
+        device = torch.device(args.device)
+
+    model = model.to(device)
+
+    print("Model loaded. Device:", device)
+
+    multiple_records = len(records) > 1
+    written_files = []
+    written_score_files = []
+    summaries = []
+
+    for record_name, sequence, offset in records:
+        print(f"\nSequence '{record_name}': {len(sequence)} bp")
+
+        regions, bin_table = analyse_record(
+            record_name=record_name,
+            sequence=sequence,
+            model=model,
+            device=device,
+            stride=args.stride,
+            percentile=args.percentile,
+            min_score=args.min_score,
+            max_gap=args.max_gap,
+            min_length=args.min_length,
+            metadata_path=args.metadata,
+            verbose=verbose
+        )
+
+        # Summary values describe the whole original sequence only,
+        # so they use coordinates before the crop offset is added back.
+        summary = build_sample_summary(
+            record_name=record_name,
+            seq_len=len(sequence),
+            regions=regions,
+            bin_table=bin_table
+        )
+        summaries.append(summary)
+
+        print(
+            f"Enhancer score for '{record_name}': "
+            f"burden = {summary['enhancer_burden_score']:.4f}, "
+            f"regions = {summary['candidate_enhancer_regions']}, "
+            f"enhancer bp = {summary['total_enhancer_bp']}"
+        )
+
+        # Add the crop offset back to get coordinates on the full sequence.
+        regions = [
+            (start + offset, end + offset, score)
+            for start, end, score in regions
+        ]
+
+        if multiple_records:
+            record_output = output_path.with_name(
+                f"{output_path.stem}_{safe_filename(record_name)}.bed"
+            )
+        else:
+            record_output = output_path
+
+        export_bed(
+            enhancer_regions=regions,
+            chrom=record_name,
+            output_path=record_output,
+            score_scale=args.score_scale,
+            score_mode=args.score_mode
+        )
+        written_files.append(record_output)
+
+        scores_output = record_output.with_name(
+            record_output.stem + "_scores.tsv"
+        )
+        written_scores = export_full_scores(
+            bin_table=bin_table,
+            chrom=record_name,
+            output_path=scores_output,
+            offset=offset
+        )
+        written_score_files.append(written_scores)
+
+    print("\nDone. BED file(s):")
+    for path in written_files:
+        print(" ", path.resolve())
+
+    print("\nDone. Full-score file(s):")
+    for path in written_score_files:
+        print(" ", path.resolve())
+
+    summary_output = output_path.with_name(
+        output_path.stem + "_summary.tsv"
+    )
+    export_summary(summaries, summary_output)
+
+    print("\nPatient enhancer scores:")
+    for summary in summaries:
+        print(
+            f"  {summary['record']}: "
+            f"{summary['enhancer_burden_score']:.4f}"
+        )
+
+
+if __name__ == "__main__":
+    main()
